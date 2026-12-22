@@ -28,3 +28,5 @@
 ***5642bee8-a5ff-11dc-8314-0800200c9a66***
 {"uuid": "TRASH1", "typeName": "webforms.WebForm", "title": "Binned", "createdAt": 1544616060, "updatedAt": 1544616060, "securityLevel": "SL5", "secureContents": {"fields": [{"name": "user", "type": "T", "designation": "username", "value": "gone"}, {"name": "pass", "type": "P", "designation": "password", "value": "gone-pass"}]}, "trashed": true}
 ***5642bee8-a5ff-11dc-8314-0800200c9a66***
+{"uuid": "LOGIN3", "typeName": "webforms.WebForm", "title": "Same URL", "createdAt": 1544616060, "updatedAt": 1544616060, "securityLevel": "SL5", "location": "https://same.example.com/", "secureContents": {"fields": [{"name": "user", "type": "T", "designation": "username", "value": "kim"}, {"name": "pass", "type": "P", "designation": "password", "value": "pw-long-3"}], "URLs": [{"label": "", "url": "https://same.example.com/"}], "sections": [{"title": "", "name": "s", "fields": [{"k": "concealed", "n": "TOTP_3", "t": "app code", "v": "steam://ABC"}]}]}}
+***5642bee8-a5ff-11dc-8314-0800200c9a66***

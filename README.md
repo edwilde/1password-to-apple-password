@@ -294,7 +294,7 @@ A `.1pif` export produces the same output files:
 - Trashed items are counted in the report, not converted.
 - Records that can't be read are listed by line number under `NOT CONVERTED` in `report.txt`.
 - Only exports made on a Mac are supported. 1Password 4 for Windows writes a different layout.
-- Apple may refuse rows with no username or password, such as secure notes and identities. Check the list of skipped rows that Passwords shows after importing.
+- Apple may refuse rows with no URL, username or password, such as secure notes, identities and servers. Check the list of skipped rows that Passwords shows after importing.
 
 The export and the output are plaintext. Keep both out of synced and backed up folders, and delete them after importing.
 

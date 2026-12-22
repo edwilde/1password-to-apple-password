@@ -49,7 +49,7 @@ class OnePifTest(unittest.TestCase):
         self.assertEqual(
             {"Full login", "Bare secret", "Garage door", "Build server",
              "Old account", "Old passport", "Me", "Wifi note",
-             "Unknown type", ""}, set(self.imported))
+             "Unknown type", "Same URL", ""}, set(self.imported))
         self.assertEqual({"Visa"}, set(self.rows("credit_cards.csv")))
         self.assertEqual({"Editor licence"},
                          set(self.rows("software_licenses.csv")))
@@ -96,8 +96,16 @@ class OnePifTest(unittest.TestCase):
             self.imported["Bare secret"]["OTPAuth"])
 
     def test_unusable_otp_value_stays_in_the_notes(self):
-        """A one-time password that is not base32 is not offered as OTP."""
-        self.assertIsNone(onepass_to_apple.otpauth_uri("steam://ABC", "x"))
+        """A code that is not base32 goes to Notes instead of OTPAuth."""
+        row = self.imported["Same URL"]
+        self.assertEqual("", row["OTPAuth"])
+        self.assertIn("app code: steam://ABC", row["Notes"])
+
+    def test_repeated_url_is_listed_once(self):
+        """The primary URL is not repeated as an additional URL."""
+        row = self.imported["Same URL"]
+        self.assertEqual("https://same.example.com/", row["URL"])
+        self.assertNotIn("Additional URLs", row["Notes"])
 
     def test_credentials_outside_form_fields_are_found(self):
         """Password, server and legacy account credentials are imported."""
