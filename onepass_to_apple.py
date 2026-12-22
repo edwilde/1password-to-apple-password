@@ -49,23 +49,28 @@ CATEGORY_MAP = {
     "002": "Credit Card",
     "003": "Secure Note",
     "004": "Identity",
-    "005": "Software License",
-    "006": "Bank Account",
-    "100": "Database",
-    "101": "Driver License",
-    "102": "Outdoor License",
-    "103": "Membership",
-    "104": "Passport",
-    "105": "Rewards Program",
-    "106": "Social Security Number",
-    "107": "Wireless Router",
-    "108": "Server",
-    "109": "Email Account",
-    "110": "API Credential",
-    "111": "Medical Record",
-    "112": "SSH Key",
+    "005": "Password",
+    "006": "Document",
+    "100": "Software License",
+    "101": "Bank Account",
+    "102": "Database",
+    "103": "Driver License",
+    "104": "Outdoor License",
+    "105": "Membership",
+    "106": "Passport",
+    "107": "Rewards Program",
+    "108": "Social Security Number",
+    "109": "Wireless Router",
+    "110": "Server",
+    "111": "Email Account",
+    "112": "API Credential",
     "113": "Passkey",
+    "114": "SSH Key",
 }
+
+# Secure notes have no fields of their own, so a card or licence kept in one
+# can only be recognised by its field titles.
+SECURE_NOTE = "003"
 
 PASSKEY_KEYWORDS = {"passkey", "fido2", "webauthn", "discoverable credential",
                     "passkeys"}
@@ -84,6 +89,14 @@ def extract_1pux(pux_path, out_dir, dry_run=False):
         sys.exit(1)
 
     tmp_dir = tempfile.mkdtemp(prefix="1pux_")
+    try:
+        return read_1pux(pux_path, tmp_dir, out_dir, dry_run)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def read_1pux(pux_path, tmp_dir, out_dir, dry_run):
+    """Unzip a .1pux into tmp_dir and return its JSON and attachment count."""
     try:
         with zipfile.ZipFile(pux_path, 'r') as zf:
             zf.extractall(tmp_dir)
@@ -124,7 +137,6 @@ def extract_1pux(pux_path, out_dir, dry_run=False):
         print(f"[Step 1] No files/ folder found in .1pux "
               f"(no attachments)")
 
-    shutil.rmtree(tmp_dir, ignore_errors=True)
     print(f"[Step 1] Extracted and parsed '{pux_path.name}'")
     return data, attachment_count
 
@@ -264,6 +276,8 @@ def flatten_item(item):
             username = field.get('value', '')
         elif field.get('designation') == 'password':
             password = field.get('value', '')
+    if not password:
+        password = item.get('details', {}).get('password', '')
     flat['Username'] = username
     flat['Password'] = password
     flat['Notes'] = item.get('notesPlain',
@@ -515,8 +529,8 @@ def get_extra_urls(row, headers):
 def is_credit_card(row, field_titles):
     """Detect credit cards by category UUID or field heuristics."""
     cat_id = (row.get("categoryUuid", "") or "").strip()
-    if cat_id == "002":
-        return True
+    if cat_id in CATEGORY_MAP and cat_id != SECURE_NOTE:
+        return cat_id == "002"
     lower = {t.lower() for t in field_titles}
     return len(lower & CREDIT_CARD_MARKERS) >= 3
 
@@ -524,8 +538,8 @@ def is_credit_card(row, field_titles):
 def is_software_license(row, field_titles):
     """Detect software licenses by category UUID or field heuristics."""
     cat_id = (row.get("categoryUuid", "") or "").strip()
-    if cat_id == "005":
-        return True
+    if cat_id in CATEGORY_MAP and cat_id != SECURE_NOTE:
+        return cat_id == "100"
     lower = {t.lower() for t in field_titles}
     license_markers = {"license key", "licensed to", "version",
                        "registered email"}
@@ -711,7 +725,10 @@ def secure_delete_dir(dir_path):
                 f.unlink()
             except Exception as e:
                 print(f"  Warning: Could not securely delete {f}: {e}")
-                f.unlink(missing_ok=True)
+                try:
+                    f.unlink()
+                except FileNotFoundError:
+                    pass
 
     # Remove empty directories
     for d in sorted(files, reverse=True):
@@ -908,6 +925,7 @@ def main():
 
     out_dir = Path(args.output) if args.output else Path(
         pux_path.stem + "_output")
+    os.umask(0o077)  # output holds plaintext secrets: owner access only
     out_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"\n{'=' * 60}")
