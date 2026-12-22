@@ -2,4 +2,4 @@ __pycache__/
 *_output/
 *.1pux
 *.1pif
-!tests/fixtures/*.1pif
+!tests/fixtures/**

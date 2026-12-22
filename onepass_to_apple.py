@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-1Password (.1pux) to Apple Passwords Converter
+1Password (.1pux or .1pif) to Apple Passwords Converter
 
-Takes a .1pux export file and produces Apple Passwords-ready CSV
+Takes a .1pux export (1Password 8) or a .1pif export (1Password 7) and produces Apple Passwords-ready CSV
 along with reference files for items that need manual handling.
 
 Usage:
   python3 onepass_to_apple.py export.1pux                   # full run
+  python3 onepass_to_apple.py export.1pif                   # 1Password 7 export
   python3 onepass_to_apple.py export.1pux -o ./my_output    # custom output dir
   python3 onepass_to_apple.py export.1pux --dry-run         # preview only, no passwords written
   python3 onepass_to_apple.py export.1pux --per-vault       # one import CSV per vault
@@ -26,15 +27,16 @@ import json
 import sys
 import csv
 import os
+import re
 import argparse
 import hashlib
 import zipfile
 import shutil
 import tempfile
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
 from collections import OrderedDict, Counter
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 
 # ── Config ──────────────────────────────────────────────────────────────────
@@ -139,6 +141,302 @@ def read_1pux(pux_path, tmp_dir, out_dir, dry_run):
 
     print(f"[Step 1] Extracted and parsed '{pux_path.name}'")
     return data, attachment_count
+
+
+# ── Step 1b: Load .1pif ─────────────────────────────────────────────────────
+
+PIF_CATEGORIES = {
+    "webforms.WebForm": "001",
+    "wallet.financial.CreditCard": "002",
+    "securenotes.SecureNote": "003",
+    "identities.Identity": "004",
+    "passwords.Password": "005",
+    "wallet.computer.License": "100",
+    "wallet.financial.BankAccountUS": "101",
+    "wallet.computer.Database": "102",
+    "wallet.onlineservices.MySQLConnection": "102",
+    "wallet.government.DriversLicense": "103",
+    "wallet.government.HuntingLicense": "104",
+    "wallet.membership.Membership": "105",
+    "wallet.government.Passport": "106",
+    "wallet.membership.RewardProgram": "107",
+    "wallet.government.SsnUS": "108",
+    "wallet.computer.Router": "109",
+    "wallet.computer.UnixServer": "110",
+    "wallet.onlineservices.Email": "111",
+    "wallet.onlineservices.Email.v2": "111",
+    "wallet.onlineservices.AmazonS3": "001",
+    "wallet.onlineservices.DotMac": "001",
+    "wallet.onlineservices.FTP": "001",
+    "wallet.onlineservices.GenericAccount": "001",
+    "wallet.onlineservices.InstantMessenger": "001",
+    "wallet.onlineservices.ISP": "001",
+    "wallet.onlineservices.iTunes": "001",
+}
+
+# Credentials held outside secureContents.fields, in order of preference
+PIF_USERNAME_KEYS = ("username", "userid", "pop_username")
+PIF_PASSWORD_KEYS = ("password", "pop_password")
+
+# secureContents keys that are not item fields
+PIF_NON_FIELD_KEYS = {"sections", "fields", "notesPlain", "URLs",
+                      "passwordHistory", "customIcon", "htmlMethod",
+                      "htmlAction", "htmlName", "htmlID"}
+
+# Web form controls that hold no user data: checkbox, radio, submit, button
+PIF_CONTROL_TYPES = {"C", "R", "I", "B"}
+
+PIF_ADDRESS_KEYS = ("street", "city", "state", "zip", "country")
+PIF_IDENTITY_ADDRESS_KEYS = PIF_ADDRESS_KEYS + ("address1", "address2")
+
+
+def read_1pif_records(data_file):
+    """Return (records, skipped) from a data.1pif file."""
+    records = []
+    skipped = []
+    with open(data_file, 'r', encoding='utf-8-sig') as f:
+        for number, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith("***"):
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                skipped.append(f"line {number}: not valid JSON")
+                continue
+            if not isinstance(record, dict) or not record.get("typeName"):
+                skipped.append(f"line {number}: no typeName "
+                               f"(not a 1Password for Mac record)")
+                continue
+            records.append(record)
+    return records, skipped
+
+
+def format_1pif_value(kind, value):
+    """Render a section field value as readable text."""
+    if kind == "date" and isinstance(value, int):
+        try:
+            moment = datetime(1970, 1, 1) + timedelta(seconds=value)
+            return moment.date().isoformat()
+        except OverflowError:
+            return str(value)
+    if kind == "monthYear" and re.match(r"\d{6}$", str(value)):
+        return f"{str(value)[:4]}-{str(value)[4:]}"
+    if isinstance(value, dict):
+        keys = [k for k in PIF_ADDRESS_KEYS if k in value]
+        keys += [k for k in value if k not in PIF_ADDRESS_KEYS]
+        return ", ".join(str(value[k]) for k in keys if value[k])
+    if isinstance(value, list):
+        return json.dumps(value, ensure_ascii=False)
+    return str(value)
+
+
+def otpauth_uri(value, title):
+    """Return value as an otpauth:// URI, or None if it is not a secret."""
+    if value.lower().startswith("otpauth://"):
+        return value
+    secret = re.sub(r"[\s-]", "", value).upper().rstrip("=")
+    if re.match(r"[A-Z2-7]+$", secret):
+        return f"otpauth://totp/{quote(title or 'login')}?secret={secret}"
+    return None
+
+
+def convert_1pif_sections(secure, title):
+    """Map secureContents.sections to 1PUX sections, dropping empty fields."""
+    sections = []
+    for section in secure.get("sections") or []:
+        fields = []
+        for field in section.get("fields") or []:
+            text = format_1pif_value(field.get("k"), field.get("v")) \
+                if field.get("v") not in (None, "") else ""
+            if not text:
+                continue
+            name = field.get("n") or ""
+            uri = otpauth_uri(text, title) if name.startswith("TOTP_") \
+                else None
+            fields.append({
+                "title": field.get("t") or "",
+                "id": name,
+                "value": {"totp": uri} if uri else {"string": text},
+            })
+        if fields:
+            sections.append({"title": section.get("title") or "",
+                             "name": section.get("name") or "",
+                             "fields": fields})
+    return sections
+
+
+def extra_section(title, pairs):
+    """Build a section list from (field title, text) pairs."""
+    if not pairs:
+        return []
+    return [{"title": title, "name": title,
+             "fields": [{"title": name, "id": name, "value": {"string": text}}
+                        for name, text in pairs]}]
+
+
+def loose_1pif_fields(secure, sections, type_name, used):
+    """Return the secureContents values that no section field repeats."""
+    covered = {f["id"] for s in sections for f in s["fields"]} | used
+    if type_name == "identities.Identity" and "address" in covered:
+        covered.update(PIF_IDENTITY_ADDRESS_KEYS)
+
+    pairs = []
+    dates = OrderedDict()
+    for key, value in secure.items():
+        if key in PIF_NON_FIELD_KEYS or key in covered \
+                or value in (None, "", [], {}):
+            continue
+        part = re.match(r"(.+)_(yy|mm|dd)$", key)
+        if part:
+            if part.group(1) not in covered:
+                dates.setdefault(part.group(1), {})[part.group(2)] = value
+            continue
+        if key.endswith("_local") and key[:-len("_local")] in covered:
+            continue
+        pairs.append((key, format_1pif_value(None, value)))
+
+    for base, parts in dates.items():
+        pairs = [(name, text) for name, text in pairs if name != base]
+        pairs.append((base, "-".join(str(parts[p]).zfill(2)
+                                     for p in ("yy", "mm", "dd")
+                                     if p in parts)))
+    return [(name.replace("_", " "), text) for name, text in pairs]
+
+
+def convert_1pif_credentials(secure, type_name):
+    """Return (username, password, extra form fields, secure keys used)."""
+    username = password = ""
+    others = []
+    used = set()
+    for field in secure.get("fields") or []:
+        value = field.get("value")
+        if value in (None, ""):
+            continue
+        if field.get("designation") == "username" and not username:
+            username = str(value)
+        elif field.get("designation") == "password" and not password:
+            password = str(value)
+        elif field.get("type") not in PIF_CONTROL_TYPES:
+            others.append((field.get("name") or field.get("id") or "field",
+                           str(value)))
+    extras = [(name, value) for name, value in others
+              if value not in (username, password)]
+
+    # An identity's username is a personal default, not a credential
+    if type_name != "identities.Identity":
+        for key in PIF_USERNAME_KEYS:
+            if not username and secure.get(key):
+                username = str(secure[key])
+                used.add(key)
+        for key in PIF_PASSWORD_KEYS:
+            if not password and secure.get(key):
+                password = str(secure[key])
+                used.add(key)
+    return username, password, extras, used
+
+
+def convert_1pif_record(record, folders):
+    """Map one 1PIF record to the shape of a 1PUX item."""
+    secure = record.get("secureContents") or {}
+    type_name = record["typeName"]
+    title = record.get("title") or ""
+
+    username, password, extras, used = convert_1pif_credentials(
+        secure, type_name)
+    sections = convert_1pif_sections(secure, title)
+    loose = loose_1pif_fields(secure, sections, type_name, used)
+    sections += extra_section("Web Form Details", extras)
+    sections += extra_section("Other Details", loose)
+
+    urls = []
+    for url in [record.get("location")] + [
+            u.get("url") for u in secure.get("URLs") or []]:
+        if url and url not in urls:
+            urls.append(url)
+
+    tags = list((record.get("openContents") or {}).get("tags") or [])
+    folder = folders.get(record.get("folderUuid"))
+    if folder:
+        tags.append(folder)
+
+    return {
+        "uuid": record.get("uuid", ""),
+        "createdAt": record.get("createdAt"),
+        "updatedAt": record.get("updatedAt"),
+        "state": "trashed" if record.get("trashed") else "active",
+        "categoryUuid": PIF_CATEGORIES.get(type_name, type_name),
+        "overview": {
+            "title": title,
+            "url": urls[0] if urls else "",
+            "urls": [{"url": url} for url in urls],
+            "tags": tags,
+        },
+        "details": {
+            "loginFields": [
+                {"designation": "username", "value": username},
+                {"designation": "password", "value": password},
+            ],
+            "notesPlain": secure.get("notesPlain") or "",
+            "sections": sections,
+        },
+    }
+
+
+def copy_1pif_attachments(pif_dir, out_dir, dry_run):
+    """Copy attachments/<item uuid>/ to files/ and return the file count."""
+    source = pif_dir / "attachments"
+    files = [f for f in source.rglob("*") if f.is_file()] \
+        if source.is_dir() else []
+    if not dry_run:
+        for f in files:
+            target = out_dir / "files" / f.relative_to(source)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(str(f), str(target))
+    return len(files)
+
+
+def load_1pif(pif_path, out_dir, dry_run=False):
+    """Return (1PUX-shaped data, attachment count, unreadable records)."""
+    data_file = pif_path
+    if pif_path.is_dir():
+        candidates = sorted(pif_path.glob("*.1pif"))
+        if not candidates:
+            print(f"Error: No 'data.1pif' found inside '{pif_path}'.")
+            sys.exit(1)
+        data_file = candidates[0]
+    elif not pif_path.exists():
+        print(f"Error: File '{pif_path}' not found.")
+        sys.exit(1)
+
+    records, skipped = read_1pif_records(data_file)
+    if not records:
+        print(f"Error: No 1Password for Mac records found in '{data_file}'.")
+        sys.exit(1)
+
+    folders = {r.get("uuid"): r.get("title") for r in records
+               if r["typeName"] == "system.folder.Regular"}
+    items = [convert_1pif_record(r, folders) for r in records
+             if not r["typeName"].startswith("system.")]
+
+    attachment_count = 0
+    if pif_path.is_dir() or pif_path.parent.suffix.lower() == ".1pif":
+        attachment_count = copy_1pif_attachments(data_file.parent, out_dir,
+                                                 dry_run)
+
+    print(f"[Step 1] Parsed '{pif_path.name}': {len(records)} records, "
+          f"{len(records) - len(items)} folder/system records ignored, "
+          f"{attachment_count} attachment(s)")
+    types = Counter(r["typeName"] for r in records)
+    for type_name, count in sorted(types.items()):
+        print(f"         {type_name}: {count}")
+    if skipped:
+        print(f"  Warning: {len(skipped)} record(s) could not be read, "
+              f"see report.txt")
+
+    data = {"accounts": [{"attrs": {"accountName": "1PIF"}, "vaults": [
+        {"attrs": {"name": pif_path.stem}, "items": items}]}]}
+    return data, attachment_count, skipped
 
 
 # ── Step 2: Extract items from all vaults ───────────────────────────────────
@@ -882,11 +1180,11 @@ def generate_report(pux_path, vault_summary, state_counts, counts,
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Convert 1Password .1pux export to Apple Passwords CSV",
+        description="Convert a 1Password .1pux or .1pif export to Apple Passwords CSV",
         epilog="100%% offline — no network, no APIs, no dependencies "
                "beyond Python 3.6+."
     )
-    parser.add_argument("input", help="Path to .1pux export file")
+    parser.add_argument("input", help="Path to .1pux file or .1pif folder")
     parser.add_argument("-o", "--output",
                         help="Output directory "
                              "(default: <input_stem>_output)")
@@ -929,7 +1227,7 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"\n{'=' * 60}")
-    print(f"1Password (.1pux) -> Apple Passwords Converter")
+    print(f"1Password -> Apple Passwords Converter")
     print(f"{'=' * 60}")
     print(f"Input:  {pux_path}")
     print(f"Output: {out_dir}/")
@@ -938,8 +1236,13 @@ def main():
     print()
 
     # Step 1: Extract
-    data, attachment_count = extract_1pux(pux_path, out_dir,
-                                          dry_run=args.dry_run)
+    skipped = []
+    if pux_path.suffix.lower() == ".1pif":
+        data, attachment_count, skipped = load_1pif(
+            pux_path, out_dir, dry_run=args.dry_run)
+    else:
+        data, attachment_count = extract_1pux(pux_path, out_dir,
+                                              dry_run=args.dry_run)
 
     # Step 2: Extract items
     all_items, vault_summary = extract_all_items(data)
@@ -1009,6 +1312,9 @@ def main():
         pux_path, vault_summary, state_counts, counts,
         categories, duplicates, pw_analysis, args.per_vault,
         attachment_count, passkey_items)
+    if skipped:
+        report_text += (f"\n\nNOT CONVERTED: {len(skipped)} record(s)\n  "
+                        + "\n  ".join(skipped))
 
     with open(out_dir / "report.txt", 'w', encoding='utf-8') as f:
         f.write(report_text)

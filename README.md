@@ -1,6 +1,6 @@
 # 1Password to Apple Passwords Converter
 
-A single offline Python script that converts 1Password `.1pux` exports into Apple Passwords-compatible CSV — with no data left behind.
+A single offline Python script that converts 1Password `.1pux` and `.1pif` exports into Apple Passwords-compatible CSV — with no data left behind.
 
 ## Why This Exists
 
@@ -21,7 +21,7 @@ This script extracts everything, merges extra fields into the Notes column so no
 ## Requirements
 
 - Python 3.6+
-- A `.1pux` export from 1Password
+- A `.1pux` export (1Password 8) or a `.1pif` export (1Password 7 for Mac)
 
 ## How to Export from 1Password
 
@@ -30,6 +30,14 @@ This script extracts everything, merges extra fields into the Notes column so no
 3. Choose format: **1PUX**
 4. Save the `.1pux` file
 5. Run this script on that file
+
+### 1Password 7 for Mac
+
+1. Switch to one vault and choose **File → Export → All Items**. "All Vaults" can't be exported, so repeat this for each vault
+2. Choose format: **1Password Interchange Format (.1pif)**
+3. Run this script on the exported `.1pif` folder, with a different `-o` folder for each vault
+
+See [1Password 7 Exports](#1password-7-exports) for what is carried over.
 
 ## Quick Start
 
@@ -42,7 +50,7 @@ That's it. Output goes to `export_output/`. Import `apple_passwords_import.csv` 
 ## Usage
 
 ```
-python3 onepass_to_apple.py <export.1pux> [options]
+python3 onepass_to_apple.py <export.1pux | export.1pif> [options]
 
 Options:
   -o, --output DIR       Output directory (default: <input_stem>_output)
@@ -267,6 +275,38 @@ The script runs 6 steps in sequence:
 The script handles multiple 1Password accounts and vaults automatically. All vaults are combined into a single import file by default. Use `--per-vault` for separate files, or `--interactive` to pick specific vaults.
 
 The vault name is preserved in `all_fields_flat.csv` (column `_vault_name`) if you need to trace which item came from which vault.
+
+## 1Password 7 Exports
+
+A `.1pif` export produces the same output files:
+
+| 1Password 7 | Output |
+|-------------|--------|
+| Custom fields, extra web form fields, extra URLs | Notes |
+| Username and password of Password, Server, Database, Router, Email and older account items | Username and Password columns |
+| One-time password | OTPAuth. A plain base32 secret is wrapped in an `otpauth://` URI |
+| Dates | Written as `YYYY-MM-DD` or `YYYY-MM` |
+| Folder name | Added to the `tags` column of `all_fields_flat.csv` |
+| Attachments | `files/<item uuid>/`. Match the uuid to an item in `all_fields_flat.csv` |
+
+- Password history, custom icons and web form checkboxes, radio buttons and submit buttons are not carried over.
+- 1Password 7 users have reported that Documents and some attachments are missing from `.1pif` exports. Compare `files/` with the app before deleting anything.
+- Trashed items are counted in the report, not converted.
+- Records that can't be read are listed by line number under `NOT CONVERTED` in `report.txt`.
+- Only exports made on a Mac are supported. 1Password 4 for Windows writes a different layout.
+- Apple may refuse rows with no username or password, such as secure notes and identities. Check the list of skipped rows that Passwords shows after importing.
+
+The export and the output are plaintext. Keep both out of synced and backed up folders, and delete them after importing.
+
+### Older Macs
+
+You can convert on the Mac that runs 1Password 7 and import on a newer one. For macOS 10.13 or 10.14, use the Python 3.13 installer from [python.org](https://www.python.org/downloads/macos/): Python 3.14 needs macOS 10.15. Move the CSV in an encrypted disk image.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
 
 ## Troubleshooting
 
